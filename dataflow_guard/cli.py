@@ -1,8 +1,9 @@
-import os
 import argparse
+import sys
+
 from dataflow_guard.contracts import DataContract
+from dataflow_guard.observability import export_json_report, generate_markdown_report
 from dataflow_guard.pipeline import GuardedPipeline
-from dataflow_guard.observability import generate_markdown_report, export_json_report
 
 
 def main():
@@ -38,7 +39,7 @@ def main():
     args = parser.parse_args()
 
     print("==================================================================")
-    print("DataFlow-Guard: Enterprise Data Quality & Idempotent Ingestion")
+    print("DataFlow-Guard: Data Quality & Idempotent Ingestion")
     print("==================================================================")
     print(f"Contract Schema: {args.contract}")
     print(f"Source Data:     {args.data}")
@@ -63,6 +64,8 @@ def main():
     print(f"  * Quarantine Ratio:       {summary.quarantine_rate * 100:.2f}%")
     print(f"  * Quality Report Saved:   {args.report}")
     print("==================================================================")
+    if not summary.is_valid:
+        sys.exit(2)  # lets schedulers and CI react to a bad batch
 
 
 if __name__ == "__main__":

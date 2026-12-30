@@ -1,7 +1,9 @@
 import os
+
 import pytest
 from pydantic import ValidationError
-from dataflow_guard.contracts import DataContract, ColumnContract
+
+from dataflow_guard.contracts import ColumnContract, DataContract
 
 
 def test_valid_data_contract_parsing():

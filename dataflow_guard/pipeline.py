@@ -1,14 +1,37 @@
-import os
-import time
+import hashlib
 import json
+import os
 import sqlite3
+import time
+from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Optional, Union, Generator, Tuple
 from datetime import datetime, timezone
+
 import pandas as pd
 
 from dataflow_guard.contracts import DataContract
-from dataflow_guard.validator import DataFrameValidator, ValidationSummary
+from dataflow_guard.validator import (
+    DataFrameValidator,
+    ValidationSummary,
+    parse_boolean,
+)
+
+
+def _to_sql(value, data_type: str):
+    """Convert one validated cell to the plain Python type SQLite should store."""
+    if pd.isna(value):
+        return None
+    if data_type == "int":
+        # int() first keeps large integers exact; float text such as "3.0" falls back.
+        try:
+            return int(value)
+        except ValueError:
+            return int(float(value))
+    if data_type == "float":
+        return float(value)
+    if data_type == "bool":
+        return int(parse_boolean(value))
+    return str(value)
 
 
 class GuardedPipeline:
@@ -45,7 +68,8 @@ class GuardedPipeline:
             null_clause = "NOT NULL" if not col.nullable else ""
             col_defs.append(f'"{col.name}" {sql_type} {null_clause}'.strip())
 
-        pk_clause = f"PRIMARY KEY ({', '.join(f'\"{pk}\"' for pk in self.contract.primary_key)})"
+        quoted_keys = ", ".join(f'"{pk}"' for pk in self.contract.primary_key)
+        pk_clause = f"PRIMARY KEY ({quoted_keys})"
         col_defs.append(pk_clause)
 
         target_sql = f"""
@@ -54,14 +78,15 @@ class GuardedPipeline:
         );
         """
 
-        quarantine_sql = f"""
+        quarantine_sql = """
         CREATE TABLE IF NOT EXISTS dataflow_quarantine (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             table_name TEXT NOT NULL,
             primary_key_val TEXT,
             reasons TEXT NOT NULL,
             raw_payload TEXT NOT NULL,
-            quarantined_at TEXT NOT NULL
+            quarantined_at TEXT NOT NULL,
+            row_hash TEXT
         );
         """
 
@@ -83,20 +108,27 @@ class GuardedPipeline:
             cursor = conn.cursor()
             cursor.execute(target_sql)
             cursor.execute(quarantine_sql)
+            columns = [r[1] for r in cursor.execute("PRAGMA table_info(dataflow_quarantine)")]
+            if "row_hash" not in columns:  # database created by version 1.0
+                cursor.execute("ALTER TABLE dataflow_quarantine ADD COLUMN row_hash TEXT")
+            cursor.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS dataflow_quarantine_row ON dataflow_quarantine (row_hash)"
+            )
             cursor.execute(audit_sql)
             conn.commit()
 
     def ingest_batch(
         self,
-        data_source: Union[str, pd.DataFrame]
-    ) -> Tuple[pd.DataFrame, pd.DataFrame, ValidationSummary]:
+        data_source: str | pd.DataFrame
+    ) -> tuple[pd.DataFrame, pd.DataFrame, ValidationSummary]:
         start_time = time.time()
 
         if isinstance(data_source, str):
             if data_source.endswith(".csv"):
-                df = pd.read_csv(data_source)
+                # Read text as written: type inference would turn the id "007" into 7.
+                df = pd.read_csv(data_source, dtype=str)
             elif data_source.endswith(".json"):
-                df = pd.read_json(data_source)
+                df = pd.read_json(data_source, dtype=False, convert_dates=False)
             else:
                 raise ValueError(f"Unsupported file format: {data_source}")
         elif isinstance(data_source, pd.DataFrame):
@@ -115,6 +147,7 @@ class GuardedPipeline:
                 cols = [c.name for c in self.contract.columns]
                 pk_set = set(self.contract.primary_key)
                 update_cols = [c for c in cols if c not in pk_set]
+                quoted_keys = ", ".join(f'"{pk}"' for pk in self.contract.primary_key)
 
                 placeholders = ", ".join(["?"] * len(cols))
                 col_names_quoted = ", ".join([f'"{c}"' for c in cols])
@@ -124,7 +157,7 @@ class GuardedPipeline:
                     upsert_sql = f"""
                     INSERT INTO "{self.contract.name}" ({col_names_quoted})
                     VALUES ({placeholders})
-                    ON CONFLICT({', '.join(f'"{pk}"' for pk in self.contract.primary_key)})
+                    ON CONFLICT({quoted_keys})
                     DO UPDATE SET {update_clause};
                     """
                 else:
@@ -134,7 +167,7 @@ class GuardedPipeline:
                     """
 
                 rows_to_insert = [
-                    tuple(None if pd.isna(row[c]) else row[c] for c in cols)
+                    tuple(_to_sql(row[c.name], c.data_type) for c in self.contract.columns)
                     for _, row in clean_df.iterrows()
                 ]
                 cursor.executemany(upsert_sql, rows_to_insert)
@@ -142,9 +175,9 @@ class GuardedPipeline:
             # 2. Insert Quarantine Rows
             if len(quarantine_df) > 0:
                 q_sql = """
-                INSERT INTO dataflow_quarantine (
-                    table_name, primary_key_val, reasons, raw_payload, quarantined_at
-                ) VALUES (?, ?, ?, ?, ?);
+                INSERT OR IGNORE INTO dataflow_quarantine (
+                    table_name, primary_key_val, reasons, raw_payload, quarantined_at, row_hash
+                ) VALUES (?, ?, ?, ?, ?, ?);
                 """
                 now_str = datetime.now(timezone.utc).isoformat()
                 q_rows = []
@@ -153,13 +186,12 @@ class GuardedPipeline:
                     # Construct pk representation
                     pk_val = "-".join([str(qrow.get(pk, "null")) for pk in self.contract.primary_key])
                     raw_dict = qrow.drop(labels=["_quarantine_reasons"], errors="ignore").to_dict()
-                    q_rows.append((
-                        self.contract.name,
-                        pk_val,
-                        str(reasons),
-                        json.dumps(raw_dict, default=str),
-                        now_str
-                    ))
+                    payload = json.dumps(raw_dict, default=str, sort_keys=True)
+                    # Re-running a batch must not record the same bad row twice.
+                    row_hash = hashlib.sha256(
+                        f"{self.contract.name}\0{payload}\0{reasons}".encode()
+                    ).hexdigest()
+                    q_rows.append((self.contract.name, pk_val, str(reasons), payload, now_str, row_hash))
                 cursor.executemany(q_sql, q_rows)
 
             # 3. Insert Audit Run Log
@@ -193,5 +225,5 @@ class GuardedPipeline:
     def count_quarantine_records(self) -> int:
         with self._connection() as conn:
             cursor = conn.cursor()
-            cursor.execute(f'SELECT COUNT(*) FROM dataflow_quarantine WHERE table_name = ?', (self.contract.name,))
+            cursor.execute('SELECT COUNT(*) FROM dataflow_quarantine WHERE table_name = ?', (self.contract.name,))
             return cursor.fetchone()[0]

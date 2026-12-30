@@ -5,8 +5,8 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from dataflow_guard.contracts import DataContract
+from dataflow_guard.observability import export_json_report, generate_markdown_report
 from dataflow_guard.pipeline import GuardedPipeline
-from dataflow_guard.observability import generate_markdown_report, export_json_report
 
 
 def run_demo():
@@ -58,7 +58,7 @@ def run_demo():
             print(f"  [Q-ID {r[0]}] Entity: {r[1]} | Violations: {r[2]}")
 
     print("\n==================================================================")
-    print("DataFlow-Guard Demo Execution Completed with 100% Integrity!")
+    print("DataFlow-Guard demo finished.")
     print("==================================================================")
 
 

@@ -1,9 +1,10 @@
+import json
 import os
 import tempfile
-import json
+
 from dataflow_guard.contracts import DataContract
+from dataflow_guard.observability import export_json_report, generate_markdown_report
 from dataflow_guard.validator import ValidationSummary
-from dataflow_guard.observability import generate_markdown_report, export_json_report
 
 
 def test_observability_reports_generation():

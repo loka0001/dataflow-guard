@@ -1,7 +1,7 @@
-import os
 import json
+import os
 from datetime import datetime, timezone
-from typing import Optional
+
 from dataflow_guard.contracts import DataContract
 from dataflow_guard.validator import ValidationSummary
 
@@ -9,36 +9,36 @@ from dataflow_guard.validator import ValidationSummary
 def generate_markdown_report(
     summary: ValidationSummary,
     contract: DataContract,
-    output_path: Optional[str] = None
+    output_path: str | None = None
 ) -> str:
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     badge = "🟢 PASSED" if summary.is_valid else "🔴 QUARANTINE THRESHOLD EXCEEDED"
     pass_pct = (summary.valid_rows / summary.total_rows * 100) if summary.total_rows > 0 else 100.0
 
     lines = [
-        f"# DataFlow-Guard: Data Quality & Observability Audit",
-        f"",
+        "# DataFlow-Guard: Data Quality & Observability Audit",
+        "",
         f"**Target Dataset:** `{contract.name}`  ",
         f"**Contract Version:** `{contract.version}`  ",
         f"**Audit Timestamp:** `{now_iso}`  ",
         f"**Health Status:** `{badge}`  ",
-        f"",
-        f"---",
-        f"",
-        f"## 1. Executive Summary",
-        f"",
-        f"| Metric | Value |",
-        f"|---|---|",
+        "",
+        "---",
+        "",
+        "## 1. Executive Summary",
+        "",
+        "| Metric | Value |",
+        "|---|---|",
         f"| **Total Ingested Rows** | `{summary.total_rows}` |",
         f"| **Accepted Valid Rows** | `{summary.valid_rows}` ({pass_pct:.1f}%) |",
         f"| **Quarantined Rows** | `{summary.quarantined_rows}` ({summary.quarantine_rate * 100:.1f}%) |",
         f"| **Allowed Max Quarantine Rate** | `{contract.max_quarantine_rate * 100:.1f}%` |",
         f"| **Pipeline Evaluation** | **{badge}** |",
-        f"",
-        f"---",
-        f"",
-        f"## 2. Column-Level Violation Matrix",
-        f"",
+        "",
+        "---",
+        "",
+        "## 2. Column-Level Violation Matrix",
+        "",
     ]
 
     if summary.column_violations:

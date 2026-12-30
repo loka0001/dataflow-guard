@@ -1,6 +1,6 @@
 import os
 import tempfile
-import sqlite3
+
 from dataflow_guard.contracts import DataContract
 from dataflow_guard.pipeline import GuardedPipeline
 

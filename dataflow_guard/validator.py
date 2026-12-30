@@ -1,10 +1,10 @@
 import re
-from typing import Tuple, Dict, List, Any
+
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from dataflow_guard.contracts import DataContract, ColumnContract
+from dataflow_guard.contracts import DataContract
 
 
 class ValidationSummary(BaseModel):
@@ -13,19 +13,24 @@ class ValidationSummary(BaseModel):
     valid_rows: int
     quarantined_rows: int
     quarantine_rate: float
-    column_violations: Dict[str, int] = Field(default_factory=dict)
-    schema_errors: List[str] = Field(default_factory=list)
+    column_violations: dict[str, int] = Field(default_factory=dict)
+    schema_errors: list[str] = Field(default_factory=list)
+
+
+BOOLEANS = {"true": 1, "false": 0, "1": 1, "0": 0, "yes": 1, "no": 0, "1.0": 1, "0.0": 0}
+
+
+def parse_boolean(value) -> float:
+    return BOOLEANS.get(str(value).strip().lower(), np.nan)
 
 
 class DataFrameValidator:
-    """
-    High-performance vectorized data contract validation engine powered by Pandas.
-    """
+    """Checks a DataFrame against a contract and splits it into clean and quarantined rows."""
 
     def __init__(self, contract: DataContract):
         self.contract = contract
 
-    def validate(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, ValidationSummary]:
+    def validate(self, df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, ValidationSummary]:
         total_rows = len(df)
         if total_rows == 0:
             summary = ValidationSummary(
@@ -62,10 +67,10 @@ class DataFrameValidator:
             empty_clean = df.iloc[0:0].copy()
             return empty_clean, df_quarantine, summary
 
-        # Vectorized boolean mask for failures (True means row FAILS validation)
+        # True means the row fails validation
         fail_mask = np.zeros(total_rows, dtype=bool)
-        row_reasons: Dict[int, List[str]] = {i: [] for i in range(total_rows)}
-        column_violations: Dict[str, int] = {}
+        row_reasons: dict[int, list[str]] = {i: [] for i in range(total_rows)}
+        column_violations: dict[str, int] = {}
 
         # 2. Check Primary Key Nullity & Uniqueness
         for pk in self.contract.primary_key:
@@ -76,6 +81,15 @@ class DataFrameValidator:
                 column_violations[f"{pk}_pk_null"] = len(indices)
                 for idx in indices:
                     row_reasons[idx].append(f"Primary key '{pk}' cannot be null")
+
+        # A key that appears twice in one batch is ambiguous: none of those rows is loaded.
+        keys = df[self.contract.primary_key]
+        duplicated = (keys.duplicated(keep=False) & keys.notna().all(axis=1)).to_numpy()
+        if np.any(duplicated):
+            fail_mask |= duplicated
+            column_violations["duplicate_primary_key"] = int(duplicated.sum())
+            for idx in np.where(duplicated)[0]:
+                row_reasons[idx].append("Primary key appears more than once in this batch")
 
         # 3. Check Each Column Assertions
         for col in self.contract.columns:
@@ -92,31 +106,27 @@ class DataFrameValidator:
             # Non-null values for further validations
             valid_val_mask = ~null_mask
 
-            # Numeric & Type Checks
+            def reject(mask, message, col=col, series=series, present=valid_val_mask, failed=col_fail):
+                mask = present & mask
+                failed[mask] = True
+                for idx in np.where(mask)[0]:
+                    row_reasons[idx].append(f"Column '{col.name}' value '{series.iloc[idx]}' {message}")
+
+            # Type and range checks
             if col.data_type in ("int", "float"):
-                # Check coercibility
-                numeric_series = pd.to_numeric(series, errors="coerce")
-                type_fails = valid_val_mask & numeric_series.isna().to_numpy()
-                if np.any(type_fails):
-                    col_fail |= type_fails
-                    for idx in np.where(type_fails)[0]:
-                        row_reasons[idx].append(f"Column '{col.name}' could not coerce to {col.data_type}")
-
-                # Range checks on coerced numeric values
-                coerced = numeric_series.to_numpy()
+                numbers = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+                reject(np.isnan(numbers), f"could not coerce to {col.data_type}")
+                if col.data_type == "int":
+                    reject(~np.isnan(numbers) & (numbers != np.floor(numbers)), "is not a whole number")
                 if col.min_value is not None:
-                    min_fails = valid_val_mask & ~np.isnan(coerced) & (coerced < col.min_value)
-                    if np.any(min_fails):
-                        col_fail |= min_fails
-                        for idx in np.where(min_fails)[0]:
-                            row_reasons[idx].append(f"Column '{col.name}' value {coerced[idx]} < min {col.min_value}")
-
+                    reject(numbers < col.min_value, f"< min {col.min_value}")
                 if col.max_value is not None:
-                    max_fails = valid_val_mask & ~np.isnan(coerced) & (coerced > col.max_value)
-                    if np.any(max_fails):
-                        col_fail |= max_fails
-                        for idx in np.where(max_fails)[0]:
-                            row_reasons[idx].append(f"Column '{col.name}' value {coerced[idx]} > max {col.max_value}")
+                    reject(numbers > col.max_value, f"> max {col.max_value}")
+            elif col.data_type == "bool":
+                reject(np.isnan(series.map(parse_boolean).to_numpy(dtype=float)), "is not a boolean")
+            elif col.data_type == "datetime":
+                parsed = pd.to_datetime(series, errors="coerce", format="ISO8601", utc=True)
+                reject(parsed.isna().to_numpy(), "is not an ISO 8601 date or time")
 
             # Regex pattern check
             if col.regex_pattern and col.data_type == "str":
@@ -132,7 +142,7 @@ class DataFrameValidator:
                 allowed_set = set(col.allowed_values)
                 for idx in np.where(valid_val_mask)[0]:
                     val = series.iloc[idx]
-                    if val not in allowed_set:
+                    if str(val) not in allowed_set:
                         col_fail[idx] = True
                         row_reasons[idx].append(f"Column '{col.name}' value '{val}' not in allowed set")
 
